@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS messages (
     UNIQUE (account, folder, uid)
 );
 CREATE INDEX IF NOT EXISTS messages_by_date ON messages (account, folder, date DESC);
+CREATE INDEX IF NOT EXISTS messages_by_seen ON messages (account, folder, seen);
 CREATE TABLE IF NOT EXISTS bodies (
     message INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
     raw BLOB NOT NULL
@@ -814,5 +815,76 @@ mod tests {
         s.upsert_messages(&[msg(1, "a", false), msg(2, "b", true)])
             .unwrap();
         assert_eq!(s.folders("a").unwrap()[0].unread, 1);
+    }
+}
+
+#[cfg(test)]
+mod perf {
+    use super::*;
+    use std::time::Instant;
+
+    /// Run with `cargo test --release perf -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing benchmark"]
+    fn large_mailbox_timings() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .replace_folders("a", &[("INBOX".into(), FolderRole::Inbox)])
+            .unwrap();
+        let batch: Vec<MessageSummary> = (0..50_000u32)
+            .map(|uid| MessageSummary {
+                account: "a".into(),
+                folder: "INBOX".into(),
+                uid: uid + 1,
+                subject: format!("Subject number {uid}"),
+                from: Contact {
+                    name: Some(format!("Sender {}", uid % 300)),
+                    address: "s@x.org".into(),
+                },
+                date: 1_700_000_000 + i64::from(uid),
+                flags: Flags {
+                    seen: uid % 7 != 0,
+                    ..Flags::default()
+                },
+                ..Default::default()
+            })
+            .collect();
+        let t = Instant::now();
+        store.upsert_messages(&batch).unwrap();
+        println!("insert 50k: {:?}", t.elapsed());
+        let t = Instant::now();
+        store.upsert_messages(&batch[..100]).unwrap();
+        println!("re-sync page of 100: {:?}", t.elapsed());
+        let q = MessageQuery {
+            account: Some("a".into()),
+            folder: Some("INBOX".into()),
+            limit: 200,
+            ..Default::default()
+        };
+        let t = Instant::now();
+        store.list_messages(&q).unwrap();
+        println!("list newest 200: {:?}", t.elapsed());
+        let t = Instant::now();
+        store.folders("a").unwrap();
+        println!("folders + unread counts: {:?}", t.elapsed());
+        let t = Instant::now();
+        let hits = store
+            .list_messages(&MessageQuery {
+                text: Some("number 4999".into()),
+                limit: 200,
+                ..Default::default()
+            })
+            .unwrap();
+        println!("search ({} hits): {:?}", hits.len(), t.elapsed());
+        let t = Instant::now();
+        store
+            .list_messages(&MessageQuery {
+                filter: ReadFilter::Unread,
+                sort: SortKey::Sender,
+                limit: 200,
+                ..q.clone()
+            })
+            .unwrap();
+        println!("unread sorted by sender: {:?}", t.elapsed());
     }
 }

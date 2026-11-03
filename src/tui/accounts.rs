@@ -140,7 +140,7 @@ pub fn draw_form(frame: &mut Frame<'_>, app: &mut App, ui: &mut Ui, area: Rect) 
         Paragraph::new(note)
             .style(ui.theme.muted())
             .wrap(Wrap { trim: true }),
-        Rect::new(inner.x, y, inner.width, 2),
+        Rect::new(inner.x + 1, y, inner.width.saturating_sub(2), 2),
     );
     y += 2;
 
