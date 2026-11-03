@@ -81,6 +81,7 @@ impl Store {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("cannot open database {}", path.display()))?;
+        restrict_permissions(path);
         Self::init(conn)
     }
 
@@ -548,6 +549,23 @@ impl Store {
     }
 }
 
+/// The cache holds private mail: keep it readable by the owner only.
+#[cfg(unix)]
+fn restrict_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let apply = |p: &Path, mode: u32| {
+        // Best effort: a filesystem without permissions (e.g. FAT) cannot comply.
+        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode));
+    };
+    if let Some(parent) = path.parent() {
+        apply(parent, 0o700);
+    }
+    apply(path, 0o600);
+}
+
+#[cfg(not(unix))]
+fn restrict_permissions(_path: &Path) {}
+
 const MESSAGE_COLUMNS: &str = "id, account, folder, uid, message_id, in_reply_to, from_name,
     from_addr, to_text, subject, date, seen, flagged, answered, has_attachment";
 
@@ -777,6 +795,17 @@ mod tests {
         assert_eq!(all[0].attachments, vec!["/tmp/x.txt".to_string()]);
         s.delete_draft(d.id).unwrap();
         assert!(s.drafts(None).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data").join("mail.db");
+        Store::open(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

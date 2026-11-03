@@ -498,3 +498,91 @@ async fn pane_focus_and_zoom_keys() {
     assert!(!h.app.zoom);
     assert_eq!(h.app.focus, Focus::List);
 }
+
+fn mouse(kind: ratatui::crossterm::event::MouseEventKind, column: u16, row: u16) -> Event {
+    Event::Input(ratatui::crossterm::event::Event::Mouse(
+        ratatui::crossterm::event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        },
+    ))
+}
+
+#[tokio::test]
+async fn mouse_selects_scrolls_resizes_and_uses_toolbar() {
+    use ratatui::crossterm::event::{MouseButton, MouseEventKind};
+    let mut h = Harness::started(true).await;
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut ui = Ui::new(Theme::new(ColorMode::TrueColor, true));
+    terminal
+        .draw(|f| tui::draw(f, &mut h.app, &mut ui))
+        .unwrap();
+
+    // Click the second message row.
+    let row_y = (0..30)
+        .find(|y| ui.hits.at(40, *y) == Some(tui::Target::ListRow(1)))
+        .unwrap();
+    tui::handle_event(
+        &mut h.app,
+        &mut ui,
+        mouse(MouseEventKind::Down(MouseButton::Left), 40, row_y),
+    );
+    assert_eq!(h.app.list_sel, 1);
+    assert_eq!(h.app.focus, Focus::List);
+    h.pump().await;
+
+    // A second click on the same row opens it full screen.
+    tui::handle_event(
+        &mut h.app,
+        &mut ui,
+        mouse(MouseEventKind::Down(MouseButton::Left), 40, row_y),
+    );
+    assert!(h.app.zoom);
+    h.app.zoom = false;
+    terminal
+        .draw(|f| tui::draw(f, &mut h.app, &mut ui))
+        .unwrap();
+
+    // Scrolling moves the selection.
+    tui::handle_event(
+        &mut h.app,
+        &mut ui,
+        mouse(MouseEventKind::ScrollUp, 40, row_y),
+    );
+    assert_eq!(h.app.list_sel, 0);
+
+    // Dragging the sidebar border resizes it.
+    let before = h.app.config.settings.sidebar_width;
+    let border_x = (0..120)
+        .find(|x| ui.hits.at(*x, 10) == Some(tui::Target::SidebarBorder))
+        .unwrap();
+    tui::handle_event(
+        &mut h.app,
+        &mut ui,
+        mouse(MouseEventKind::Down(MouseButton::Left), border_x, 10),
+    );
+    tui::handle_event(
+        &mut h.app,
+        &mut ui,
+        mouse(MouseEventKind::Drag(MouseButton::Left), border_x + 6, 10),
+    );
+    tui::handle_event(
+        &mut h.app,
+        &mut ui,
+        mouse(MouseEventKind::Up(MouseButton::Left), border_x + 6, 10),
+    );
+    assert_eq!(h.app.config.settings.sidebar_width, before + 6);
+
+    // Toolbar buttons are clickable.
+    let compose_x = (0..120)
+        .find(|x| ui.hits.at(*x, 0) == Some(tui::Target::Toolbar(tui::Button::Compose)))
+        .unwrap();
+    tui::handle_event(
+        &mut h.app,
+        &mut ui,
+        mouse(MouseEventKind::Down(MouseButton::Left), compose_x, 0),
+    );
+    assert_eq!(h.app.screen, Screen::Compose);
+}

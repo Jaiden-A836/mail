@@ -29,17 +29,28 @@ fn local(err: impl std::fmt::Display) -> ProviderError {
     ProviderError::new(ErrorKind::Rejected, format!("local cache error: {err}"))
 }
 
+/// Convert a server header into a cache row. Server-supplied text is stripped
+/// of terminal control sequences before it is stored or displayed.
 fn to_summary(account: &str, folder: &str, header: RemoteHeader) -> MessageSummary {
+    let clean = render::clean_line;
     MessageSummary {
         id: 0,
         account: account.to_string(),
         folder: folder.to_string(),
         uid: header.uid,
-        message_id: header.message_id,
-        in_reply_to: header.in_reply_to,
-        from: header.from,
-        to: header.to,
-        subject: header.subject,
+        message_id: clean(&header.message_id),
+        in_reply_to: header.in_reply_to.as_deref().map(clean),
+        from: Contact {
+            name: header
+                .from
+                .name
+                .as_deref()
+                .map(clean)
+                .filter(|n| !n.is_empty()),
+            address: clean(&header.from.address),
+        },
+        to: clean(&header.to),
+        subject: clean(&header.subject),
         date: header.date,
         flags: header.flags,
         has_attachment: header.has_attachment,
@@ -410,6 +421,18 @@ mod tests {
                 .new,
             1
         );
+    }
+
+    #[tokio::test]
+    async fn headers_are_stripped_of_terminal_escapes() {
+        let (store, mock) = setup();
+        let mut hostile = header("hi\x1b]52;c;ZXZpbA==\x07there", 1);
+        hostile.from.name = Some("\x1b[2JEvil\u{202E}".into());
+        mock.add_message("INBOX", hostile, b"x");
+        sync_folder(&store, "a", "INBOX", &mock, 100).await.unwrap();
+        let m = list(&store).await.remove(0);
+        assert!(!m.subject.contains('\x1b') && !m.subject.contains('\x07'));
+        assert_eq!(m.from.name.as_deref(), Some("[2JEvil"));
     }
 
     #[tokio::test]
