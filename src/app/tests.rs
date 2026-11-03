@@ -10,6 +10,8 @@ use super::*;
 use crate::config::{AccountConfig, AppConfig, Security, ServerConfig};
 use crate::credentials::{CredentialStore, MemoryCredentials};
 use crate::model::{Contact, Flags};
+use crate::oauth::testing::{callback, token_server};
+use crate::oauth::{Endpoints, OAuthProvider, OAuthSettings};
 use crate::provider::mock::MockProvider;
 use crate::provider::{ErrorKind, RemoteHeader};
 use crate::tui::theme::{ColorMode, Theme};
@@ -30,6 +32,7 @@ fn account() -> AccountConfig {
         display_name: Some("Me".into()),
         imap: server("imap.example.com"),
         smtp: server("smtp.example.com"),
+        auth: crate::config::AuthMethod::Password,
         signature: None,
         save_sent_copy: true,
     }
@@ -61,6 +64,35 @@ struct Harness {
 }
 
 fn harness(with_account: bool) -> Harness {
+    let mut setup = Setup::default();
+    if with_account {
+        setup.account = Some(account());
+        setup.password = true;
+    }
+    harness_with(setup)
+}
+
+struct Setup {
+    account: Option<AccountConfig>,
+    password: bool,
+    tokens: Option<crate::oauth::TokenSet>,
+    browser: BrowserOpener,
+    endpoints: Option<crate::oauth::Endpoints>,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            account: None,
+            password: false,
+            tokens: None,
+            browser: Arc::new(|_| {}),
+            endpoints: None,
+        }
+    }
+}
+
+fn harness_with(setup: Setup) -> Harness {
     let mock = Arc::new(MockProvider::new());
     for (name, role) in [
         ("INBOX", FolderRole::Inbox),
@@ -75,17 +107,16 @@ fn harness(with_account: bool) -> Harness {
     mock.add_message("INBOX", header("Older", 100, true), raw);
 
     let credentials = Arc::new(MemoryCredentials::default());
-    if with_account {
+    if setup.password {
         credentials.set(ID, "secret");
+    }
+    if let Some(tokens) = &setup.tokens {
+        crate::oauth::save_tokens(credentials.as_ref(), ID, tokens);
     }
     let provider: Arc<dyn MailProvider> = mock.clone();
     let factory: ProviderFactory = Arc::new(move |_, _| provider.clone());
     let config = AppConfig {
-        accounts: if with_account {
-            vec![account()]
-        } else {
-            Vec::new()
-        },
+        accounts: setup.account.into_iter().collect(),
         ..Default::default()
     };
     let creds: Arc<dyn CredentialStore> = credentials.clone();
@@ -95,6 +126,8 @@ fn harness(with_account: bool) -> Harness {
         store: Store::open_in_memory().unwrap(),
         credentials: creds,
         factory,
+        browser: setup.browser,
+        oauth_endpoints: setup.endpoints,
     });
     app.preview_delay = Duration::ZERO;
     Harness {
@@ -585,4 +618,191 @@ async fn mouse_selects_scrolls_resizes_and_uses_toolbar() {
         mouse(MouseEventKind::Down(MouseButton::Left), compose_x, 0),
     );
     assert_eq!(h.app.screen, Screen::Compose);
+}
+
+/// A browser stand-in that completes the sign-in with the given authorization
+/// code (or an error), as the user clicking "Allow" would.
+fn fake_browser(query: &'static str) -> BrowserOpener {
+    Arc::new(move |url: &str| {
+        let url = url.to_string();
+        tokio::spawn(async move {
+            callback(&url, |state| query.replace("{state}", state)).await;
+        });
+    })
+}
+
+fn oauth_account() -> AccountConfig {
+    AccountConfig {
+        auth: crate::config::AuthMethod::Oauth2(OAuthSettings {
+            provider: OAuthProvider::Google,
+            client_id: "client-123".into(),
+        }),
+        ..account()
+    }
+}
+
+async fn fake_endpoints() -> Endpoints {
+    let (token_url, _) = token_server(200).await;
+    Endpoints {
+        auth_url: "https://accounts.example.test/authorize".into(),
+        token_url,
+    }
+}
+
+#[tokio::test]
+async fn adding_an_oauth_account_signs_in_through_the_browser() {
+    let mut h = harness_with(Setup {
+        browser: fake_browser("code=the-code&state={state}"),
+        endpoints: Some(fake_endpoints().await),
+        ..Setup::default()
+    });
+    h.app.start();
+    h.app.account_form.cycle_preset(1); // Gmail
+    h.app.account_form.email.set("me@example.com");
+    h.app.account_form.sync_username();
+    h.app.account_form.toggle_auth().unwrap();
+    h.app.account_form.client_id.set("client-123");
+    h.app.account_form.client_secret.set("shh");
+    h.app.submit_account_form();
+    assert!(matches!(
+        h.app.dialog,
+        Some(Dialog::SignIn { url: None, .. })
+    ));
+    assert!(h.app.sign_in_running());
+    h.pump().await;
+
+    assert_eq!(h.app.config.accounts.len(), 1);
+    assert!(matches!(
+        h.app.config.accounts[0].auth,
+        crate::config::AuthMethod::Oauth2(_)
+    ));
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.screen, Screen::Mail);
+    let tokens = crate::oauth::load_tokens(h.credentials.as_ref(), ID).expect("tokens stored");
+    assert_eq!(tokens.refresh_token.as_deref(), Some("refresh-1"));
+    assert_eq!(
+        h.credentials.get(&crate::oauth::secret_key(ID)).as_deref(),
+        Some("shh")
+    );
+    assert!(h.credentials.get(ID).is_none(), "no password is stored");
+    assert!(
+        !toml::to_string(&h.app.config)
+            .unwrap()
+            .contains("refresh-1")
+    );
+    assert!(!h.mock.operations().is_empty());
+}
+
+#[tokio::test]
+async fn denied_sign_in_adds_nothing_and_reports_why() {
+    let mut h = harness_with(Setup {
+        browser: fake_browser("error=access_denied&state={state}"),
+        endpoints: Some(fake_endpoints().await),
+        ..Setup::default()
+    });
+    h.app.start();
+    h.app.account_form.cycle_preset(1);
+    h.app.account_form.email.set("me@example.com");
+    h.app.account_form.toggle_auth().unwrap();
+    h.app.account_form.client_id.set("client-123");
+    h.app.submit_account_form();
+    h.pump().await;
+    assert!(h.app.config.accounts.is_empty());
+    assert!(!h.app.account_form.testing);
+    assert!(
+        h.app
+            .account_form
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("cancelled or failed")
+    );
+    assert!(crate::oauth::load_tokens(h.credentials.as_ref(), ID).is_none());
+}
+
+#[tokio::test]
+async fn escape_cancels_a_pending_sign_in() {
+    let mut h = harness_with(Setup {
+        endpoints: Some(fake_endpoints().await),
+        ..Setup::default()
+    });
+    h.app.start();
+    h.app.account_form.cycle_preset(1);
+    h.app.account_form.email.set("me@example.com");
+    h.app.account_form.toggle_auth().unwrap();
+    h.app.account_form.client_id.set("client-123");
+    h.app.submit_account_form();
+    // Wait for the authorization URL to be announced.
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), h.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if let Event::Task(result) = event {
+            h.app.handle_task(*result);
+        }
+        if matches!(h.app.dialog, Some(Dialog::SignIn { url: Some(_), .. })) {
+            break;
+        }
+    }
+    assert!(render(&mut h.app, 100, 30).contains("Waiting for you to finish"));
+    h.press(KeyCode::Esc);
+    assert!(h.app.dialog.is_none());
+    assert!(!h.app.is_busy() && !h.app.sign_in_running());
+    assert!(!h.app.account_form.testing);
+    assert!(h.app.config.accounts.is_empty());
+}
+
+#[tokio::test]
+async fn expired_oauth_session_prompts_for_sign_in_not_a_password() {
+    let mut h = harness_with(Setup {
+        account: Some(oauth_account()),
+        endpoints: Some(fake_endpoints().await),
+        browser: fake_browser("code=the-code&state={state}"),
+        ..Setup::default()
+    });
+    h.app.start();
+    assert!(
+        matches!(h.app.dialog, Some(Dialog::SignIn { url: None, .. })),
+        "no tokens yet"
+    );
+    assert!(render(&mut h.app, 100, 30).contains("Sign in with Google"));
+    h.press(KeyCode::Enter);
+    h.pump().await;
+    assert!(crate::oauth::load_tokens(h.credentials.as_ref(), ID).is_some());
+    assert_eq!(h.app.messages.len(), 2, "mail loads after signing in");
+
+    // A later authentication failure asks for sign-in again.
+    h.app.dialog = None;
+    h.mock
+        .fail_next(ProviderError::new(ErrorKind::Auth, "AUTHENTICATIONFAILED"));
+    h.press(KeyCode::F(5));
+    h.pump().await;
+    assert!(matches!(h.app.dialog, Some(Dialog::SignIn { .. })));
+}
+
+#[tokio::test]
+async fn removing_an_oauth_account_deletes_its_tokens() {
+    let tokens = crate::oauth::TokenSet {
+        access_token: "a".into(),
+        refresh_token: Some("r".into()),
+        obtained_at: chrono::Utc::now().timestamp(),
+    };
+    let mut h = harness_with(Setup {
+        account: Some(oauth_account()),
+        tokens: Some(tokens),
+        ..Setup::default()
+    });
+    h.credentials.set(&crate::oauth::secret_key(ID), "shh");
+    h.app.start();
+    h.pump().await;
+    assert_eq!(
+        h.app.messages.len(),
+        2,
+        "stored tokens are used without prompting"
+    );
+    h.app.request_remove_account(0);
+    h.press(KeyCode::Enter);
+    assert!(crate::oauth::load_tokens(h.credentials.as_ref(), ID).is_none());
+    assert!(h.credentials.get(&crate::oauth::secret_key(ID)).is_none());
 }

@@ -111,6 +111,7 @@ fn click(app: &mut App, ui: &mut Ui, target: Target, double: bool) {
             match field {
                 FormField::Submit => app.submit_account_form(),
                 FormField::Preset => app.account_form.cycle_preset(1),
+                FormField::Auth => app.toggle_form_auth(),
                 FormField::ImapSecurity | FormField::SmtpSecurity => {
                     app.account_form.toggle_security(field)
                 }

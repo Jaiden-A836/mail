@@ -185,6 +185,26 @@ impl App {
                 }
                 _ => self.dialog = Some(Dialog::MoveTo { folders, selected }),
             },
+            Dialog::SignIn {
+                account,
+                provider,
+                url,
+            } => {
+                if self.sign_in_running() {
+                    self.dialog = Some(Dialog::SignIn {
+                        account,
+                        provider,
+                        url,
+                    });
+                    if key.code == KeyCode::Esc {
+                        self.cancel_sign_in();
+                    }
+                } else if key.code == KeyCode::Enter
+                    && let Some(id) = account
+                {
+                    self.begin_sign_in(&id);
+                }
+            }
             Dialog::Attachments { mut selected } => {
                 let count = self.attachment_count();
                 match key.code {
@@ -534,7 +554,7 @@ impl App {
         let focus = self.account_form.focus;
         let toggles = matches!(
             focus,
-            FormField::Preset | FormField::ImapSecurity | FormField::SmtpSecurity
+            FormField::Preset | FormField::Auth | FormField::ImapSecurity | FormField::SmtpSecurity
         );
         match key.code {
             KeyCode::Esc => {
@@ -556,6 +576,7 @@ impl App {
                     self.account_form.toggle_security(focus);
                 }
                 FormField::Preset => self.account_form.cycle_preset(1),
+                FormField::Auth => self.toggle_form_auth(),
                 _ => self.account_form.move_focus(1),
             },
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if toggles => match focus {
@@ -563,6 +584,7 @@ impl App {
                     let delta = if key.code == KeyCode::Left { -1 } else { 1 };
                     self.account_form.cycle_preset(delta);
                 }
+                FormField::Auth => self.toggle_form_auth(),
                 _ => self.account_form.toggle_security(focus),
             },
             _ => {
@@ -575,6 +597,10 @@ impl App {
                 }
             }
         }
+    }
+
+    pub fn toggle_form_auth(&mut self) {
+        self.account_form.error = self.account_form.toggle_auth().err().map(|e| e.to_string());
     }
 
     // ----- settings -----

@@ -28,13 +28,17 @@ use crate::credentials::CredentialStore;
 use crate::model::{
     AccountId, Draft, Folder, FolderRole, MessageQuery, MessageSummary, ReadFilter, SortKey,
 };
-use crate::provider::{MailProvider, ProviderError};
+use crate::oauth::{Endpoints, OAuthProvider, TokenSet};
+use crate::provider::{Credential, MailProvider, ProviderError};
 use crate::render::{BodyMode, ParsedMessage};
 use crate::store::Store;
 
 /// Builds a provider for an account and its password.
 pub type ProviderFactory =
-    Arc<dyn Fn(&AccountConfig, String) -> Arc<dyn MailProvider> + Send + Sync>;
+    Arc<dyn Fn(&AccountConfig, Credential) -> Arc<dyn MailProvider> + Send + Sync>;
+
+/// Opens a URL in the user's browser (replaced in tests).
+pub type BrowserOpener = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub enum Event {
     Input(TerminalEvent),
@@ -48,6 +52,9 @@ pub struct AppDeps {
     pub store: Store,
     pub credentials: Arc<dyn CredentialStore>,
     pub factory: ProviderFactory,
+    pub browser: BrowserOpener,
+    /// Replaces the provider's authorization server (tests only).
+    pub oauth_endpoints: Option<Endpoints>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,6 +195,12 @@ pub enum Dialog {
         folders: Vec<String>,
         selected: usize,
     },
+    /// Browser sign-in. `url` is set once the sign-in is running.
+    SignIn {
+        account: Option<AccountId>,
+        provider: OAuthProvider,
+        url: Option<String>,
+    },
     Attachments {
         selected: usize,
     },
@@ -237,6 +250,9 @@ pub struct App {
     paths: Option<Paths>,
     credentials: Arc<dyn CredentialStore>,
     factory: ProviderFactory,
+    browser: BrowserOpener,
+    oauth_endpoints: Option<Endpoints>,
+    sign_in_task: Option<tokio::task::AbortHandle>,
     providers: HashMap<AccountId, Arc<dyn MailProvider>>,
     tx: UnboundedSender<Event>,
     folders: HashMap<AccountId, Vec<Folder>>,
@@ -254,12 +270,23 @@ pub struct App {
     /// Text the terminal layer should place on the clipboard (OSC 52).
     pub clipboard_request: Option<String>,
     pending_account: Option<PendingAccount>,
+    /// New OAuth account waiting for its browser sign-in to finish.
+    pending_oauth: Option<(AccountConfig, Option<String>)>,
 }
 
 struct PendingAccount {
     config: AccountConfig,
-    password: String,
+    secret: PendingSecret,
     provider: Arc<dyn MailProvider>,
+}
+
+/// What to store in the credential store once the account tests successfully.
+enum PendingSecret {
+    Password(String),
+    OAuth {
+        tokens: TokenSet,
+        client_secret: Option<String>,
+    },
 }
 
 impl App {
@@ -296,6 +323,9 @@ impl App {
             paths: deps.paths,
             credentials: deps.credentials,
             factory: deps.factory,
+            browser: deps.browser,
+            oauth_endpoints: deps.oauth_endpoints,
+            sign_in_task: None,
             providers: HashMap::new(),
             tx,
             folders: HashMap::new(),
@@ -311,6 +341,7 @@ impl App {
             dirty: true,
             clipboard_request: None,
             pending_account: None,
+            pending_oauth: None,
         };
         (app, rx)
     }

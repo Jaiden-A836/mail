@@ -1,15 +1,20 @@
 //! User-level operations: messages, composing, accounts and settings.
 
 use std::path::Path;
+use std::sync::Arc;
 
+use super::forms::FormSecret;
 use super::{
-    App, Composer, ConfirmAction, Dialog, Focus, PendingAccount, ReaderState, Screen, Search,
-    SearchScope, SettingsForm, TextField, Tone,
+    App, Composer, ConfirmAction, Dialog, Focus, PendingAccount, PendingSecret, ReaderState,
+    Screen, Search, SearchScope, SettingsForm, TextField, Tone,
 };
 use crate::attachments::{default_downloads_dir, expand_home};
 use crate::compose::{self, MAX_OUTGOING_BYTES, Outgoing};
+use crate::config::AuthMethod;
 use crate::credentials::Persistence;
 use crate::model::{Contact, Draft, FolderRole};
+use crate::oauth::{self, OAuthApp, TokenManager, TokenSet};
+use crate::provider::Credential;
 use crate::provider::{FlagKind, ProviderError};
 use crate::sync::{self, SendOutcome};
 
@@ -675,7 +680,7 @@ impl App {
             return;
         }
         self.account_form.error = None;
-        let (config, password) = match self.account_form.to_account() {
+        let (config, secret) = match self.account_form.to_account() {
             Ok(v) => v,
             Err(err) => {
                 self.account_form.error = Some(format!("{err:#}"));
@@ -691,19 +696,161 @@ impl App {
             self.account_form.error = Some(format!("{} is already added", config.email));
             return;
         }
-        let provider = (self.factory)(&config, password.clone());
-        self.account_form.testing = true;
-        let test = provider.clone();
-        self.pending_account = Some(PendingAccount {
-            config,
-            password,
-            provider,
-        });
+        match secret {
+            FormSecret::Password(password) => {
+                let provider = (self.factory)(&config, Credential::Password(password.clone()));
+                self.account_form.testing = true;
+                self.test_connection(PendingAccount {
+                    config,
+                    secret: PendingSecret::Password(password),
+                    provider,
+                });
+            }
+            FormSecret::OAuth { client_secret } => {
+                let AuthMethod::Oauth2(settings) = &config.auth else {
+                    return;
+                };
+                let mut app = OAuthApp::new(settings, client_secret.clone());
+                if let Some(endpoints) = &self.oauth_endpoints {
+                    app.endpoints = endpoints.clone();
+                }
+                self.account_form.testing = true;
+                self.pending_oauth = Some((config, client_secret));
+                self.start_sign_in(None, app);
+            }
+        }
+    }
+
+    fn test_connection(&mut self, pending: PendingAccount) {
+        let test = pending.provider.clone();
+        self.pending_account = Some(pending);
         self.spawn(async move {
             super::TaskResult::Tested {
                 result: test.check().await,
             }
         });
+    }
+
+    /// Open the browser sign-in and show the progress dialog.
+    pub(super) fn start_sign_in(&mut self, account: Option<String>, app: OAuthApp) {
+        if let Some(handle) = self.sign_in_task.take() {
+            handle.abort();
+            self.busy = self.busy.saturating_sub(1);
+        }
+        self.dialog = Some(Dialog::SignIn {
+            account: account.clone(),
+            provider: app.provider,
+            url: None,
+        });
+        let tx = self.tx.clone();
+        let browser = self.browser.clone();
+        let handle = self.spawn(async move {
+            let result = oauth::authorize(&app, |url| {
+                browser(url);
+                // A closed channel only means the application is exiting.
+                let _ = tx.send(super::Event::Task(Box::new(super::TaskResult::SignInUrl {
+                    url: url.to_string(),
+                })));
+            })
+            .await;
+            super::TaskResult::SignedIn { account, result }
+        });
+        self.sign_in_task = Some(handle);
+        self.dirty = true;
+    }
+
+    /// Start (or restart) browser sign-in for an existing account.
+    pub fn begin_sign_in(&mut self, account: &str) {
+        match self.oauth_app(account) {
+            Some(app) => self.start_sign_in(Some(account.to_string()), app),
+            None => self.say(
+                "This account uses a password, not browser sign-in",
+                Tone::Warning,
+            ),
+        }
+    }
+
+    pub fn sign_in_running(&self) -> bool {
+        self.sign_in_task.is_some()
+    }
+
+    /// Abandon a running sign-in. Nothing has been stored at this point.
+    pub fn cancel_sign_in(&mut self) {
+        if let Some(handle) = self.sign_in_task.take() {
+            handle.abort();
+            self.busy = self.busy.saturating_sub(1);
+        }
+        self.pending_oauth = None;
+        self.account_form.testing = false;
+        if matches!(self.dialog, Some(Dialog::SignIn { .. })) {
+            self.dialog = None;
+        }
+        self.say("Sign-in cancelled", Tone::Info);
+    }
+
+    pub(super) fn finish_sign_in(
+        &mut self,
+        account: Option<String>,
+        result: Result<TokenSet, ProviderError>,
+    ) {
+        self.sign_in_task = None;
+        if matches!(self.dialog, Some(Dialog::SignIn { .. })) {
+            self.dialog = None;
+        }
+        let tokens = match result {
+            Ok(tokens) => tokens,
+            Err(err) => {
+                self.pending_oauth = None;
+                self.account_form.testing = false;
+                if account.is_none() {
+                    self.account_form.error = Some(err.message.clone());
+                }
+                self.say(err.message, Tone::Error);
+                return;
+            }
+        };
+        match account {
+            Some(id) => {
+                let persistence = oauth::save_tokens(self.credentials.as_ref(), &id, &tokens);
+                self.forget_provider(&id);
+                self.account_errors.remove(&id);
+                self.failures.remove(&id);
+                self.last_sync.clear();
+                self.sync_current(true);
+                if persistence == Persistence::SessionOnly {
+                    self.say("Signed in. No system keyring available: the sign-in is kept for this session only.", Tone::Warning);
+                } else {
+                    self.say("Signed in", Tone::Success);
+                }
+            }
+            None => {
+                let Some((config, client_secret)) = self.pending_oauth.take() else {
+                    return;
+                };
+                let AuthMethod::Oauth2(settings) = &config.auth else {
+                    return;
+                };
+                let mut app = OAuthApp::new(settings, client_secret.clone());
+                if let Some(endpoints) = &self.oauth_endpoints {
+                    app.endpoints = endpoints.clone();
+                }
+                let manager = Arc::new(TokenManager::new(
+                    &config.id,
+                    app,
+                    self.credentials.clone(),
+                    tokens.clone(),
+                ));
+                let provider = (self.factory)(&config, Credential::OAuth(manager));
+                self.test_connection(PendingAccount {
+                    config,
+                    secret: PendingSecret::OAuth {
+                        tokens,
+                        client_secret,
+                    },
+                    provider,
+                });
+            }
+        }
     }
 
     pub(super) fn finish_account_test(&mut self, result: Result<(), ProviderError>) {
@@ -720,7 +867,21 @@ impl App {
             self.account_form.error = Some(format!("{err:#}"));
             return;
         }
-        let persistence = self.credentials.set(&id, &pending.password);
+        let (persistence, what) = match pending.secret {
+            PendingSecret::Password(password) => (self.credentials.set(&id, &password), "password"),
+            PendingSecret::OAuth {
+                tokens,
+                client_secret,
+            } => {
+                if let Some(secret) = client_secret {
+                    self.credentials.set(&oauth::secret_key(&id), &secret);
+                }
+                (
+                    oauth::save_tokens(self.credentials.as_ref(), &id, &tokens),
+                    "sign-in",
+                )
+            }
+        };
         self.providers.insert(id.clone(), pending.provider);
         self.save_config();
         self.screen = Screen::Mail;
@@ -728,9 +889,9 @@ impl App {
         self.reload_folders();
         self.select_inbox_of(&id);
         match persistence {
-            Persistence::Keyring => self.say("Account added. Password saved in the system keyring.", Tone::Success),
+            Persistence::Keyring => self.say(format!("Account added. The {what} is saved in the system keyring."), Tone::Success),
             Persistence::SessionOnly => self.say(
-                "Account added. No system keyring available: the password is kept for this session only.",
+                format!("Account added. No system keyring available: the {what} is kept for this session only."),
                 Tone::Warning,
             ),
         }
@@ -752,6 +913,7 @@ impl App {
     fn remove_account(&mut self, id: &str) {
         self.config.remove_account(id);
         self.credentials.delete(id);
+        oauth::forget(self.credentials.as_ref(), id);
         self.forget_provider(id);
         if let Err(err) = self.store.remove_account(id) {
             self.say(format!("Cannot clear the cache: {err:#}"), Tone::Error);
@@ -777,6 +939,11 @@ impl App {
 
     pub fn update_account_password(&mut self, index: usize) {
         if let Some(account) = self.config.accounts.get(index) {
+            if matches!(account.auth, AuthMethod::Oauth2(_)) {
+                let id = account.id.clone();
+                self.begin_sign_in(&id);
+                return;
+            }
             self.dialog = Some(Dialog::Password {
                 account: account.id.clone(),
                 field: TextField::masked(),

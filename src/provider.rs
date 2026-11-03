@@ -8,12 +8,21 @@ mod imap_smtp;
 pub mod mock;
 
 use std::fmt;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
 pub use imap_smtp::ImapSmtpProvider;
 
 use crate::model::{Contact, Flags, FolderRole};
+use crate::oauth::TokenManager;
+
+/// What an account authenticates with.
+#[derive(Clone)]
+pub enum Credential {
+    Password(String),
+    OAuth(Arc<TokenManager>),
+}
 
 /// Header data for one remote message.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

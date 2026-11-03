@@ -172,6 +172,7 @@ pub fn deps() -> anyhow::Result<AppDeps> {
             display_name: Some("Demo User".into()),
             imap: server("imap.demo.invalid", 993),
             smtp: server("smtp.demo.invalid", 465),
+            auth: crate::config::AuthMethod::Password,
             signature: None,
             save_sent_copy: true,
         }],
@@ -182,6 +183,8 @@ pub fn deps() -> anyhow::Result<AppDeps> {
     let provider: Arc<dyn MailProvider> = mock;
     let factory: ProviderFactory = Arc::new(move |_, _| provider.clone());
     Ok(AppDeps {
+        browser: Arc::new(|_| {}),
+        oauth_endpoints: None,
         config,
         paths: None,
         store: Store::open_in_memory()?,

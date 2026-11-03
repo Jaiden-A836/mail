@@ -5,10 +5,12 @@
 //! envelope is explicit and Bcc recipients are never exposed in headers.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use email::account::config::AccountConfig as LibAccountConfig;
+use email::account::config::oauth2::{OAuth2Config, OAuth2Method};
 use email::backend::{Backend, BackendBuilder};
 use email::envelope::Id;
 use email::envelope::flag::{Flag, Flags as LibFlags};
@@ -24,16 +26,16 @@ use email::message::add::AddMessage;
 use email::message::r#move::MoveMessages;
 use email::message::peek::PeekMessages;
 use email::tls::{Encryption, Tls};
-use mail_send::SmtpClientBuilder;
 use mail_send::smtp::message::{Address as SmtpAddress, Message as SmtpMessage};
+use mail_send::{Credentials, SmtpClientBuilder};
 use secret::Secret;
 use tokio::sync::Mutex;
 
 use super::{
-    ErrorKind, FlagKind, FolderStatus, MailProvider, ProviderError, ProviderResult, RemoteHeader,
-    SendRequest,
+    Credential, ErrorKind, FlagKind, FolderStatus, MailProvider, ProviderError, ProviderResult,
+    RemoteHeader, SendRequest,
 };
-use crate::config::{AccountConfig, Security};
+use crate::config::{AccountConfig, AuthMethod, Security};
 use crate::model::{Contact, Flags, FolderRole};
 
 const SMTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -42,16 +44,45 @@ type ImapBackend = Backend<ImapContext>;
 
 pub struct ImapSmtpProvider {
     config: AccountConfig,
-    password: String,
+    credential: Credential,
     backend: Mutex<Option<Arc<ImapBackend>>>,
+    /// The next connection must use a freshly renewed OAuth access token.
+    renew_token: AtomicBool,
+}
+
+/// Text that suggests the server refused our credentials, including the
+/// errors email-lib raises when its own OAuth refresh cannot run.
+fn looks_like_auth_failure(error: &ProviderError) -> bool {
+    let lower = error.message.to_lowercase();
+    error.kind == ErrorKind::Auth
+        || ["refresh token", "oauth", "xoauth2", "access token"]
+            .iter()
+            .any(|n| lower.contains(n))
 }
 
 impl ImapSmtpProvider {
-    pub fn new(config: AccountConfig, password: String) -> Self {
+    pub fn new(config: AccountConfig, credential: Credential) -> Self {
         Self {
             config,
-            password,
+            credential,
             backend: Mutex::new(None),
+            renew_token: AtomicBool::new(false),
+        }
+    }
+
+    fn is_oauth(&self) -> bool {
+        matches!(self.credential, Credential::OAuth(_))
+    }
+
+    /// The password, or a valid OAuth access token.
+    async fn secret(&self) -> ProviderResult<String> {
+        match &self.credential {
+            Credential::Password(password) => Ok(password.clone()),
+            Credential::OAuth(manager) => {
+                manager
+                    .access_token(self.renew_token.swap(false, Ordering::SeqCst))
+                    .await
+            }
         }
     }
 
@@ -64,7 +95,7 @@ impl ImapSmtpProvider {
         })
     }
 
-    fn imap_config(&self) -> Arc<ImapConfig> {
+    fn imap_config(&self, secret: &str) -> Arc<ImapConfig> {
         let imap = &self.config.imap;
         let tls = Tls::default();
         Arc::new(ImapConfig {
@@ -75,9 +106,20 @@ impl ImapSmtpProvider {
                 Security::StartTls => Encryption::StartTls(tls),
             }),
             login: imap.username.clone(),
-            auth: ImapAuthConfig::Password(email::account::config::passwd::PasswordConfig(
-                Secret::new_raw(self.password.clone()),
-            )),
+            auth: match &self.config.auth {
+                AuthMethod::Password => ImapAuthConfig::Password(
+                    email::account::config::passwd::PasswordConfig(Secret::new_raw(secret)),
+                ),
+                // Only the access token is handed over. Renewal is done by
+                // `TokenManager`, so email-lib has no refresh token to use
+                // and rotated tokens are never lost.
+                AuthMethod::Oauth2(settings) => ImapAuthConfig::OAuth2(OAuth2Config {
+                    method: OAuth2Method::XOAuth2,
+                    client_id: settings.client_id.clone(),
+                    access_token: Secret::new_raw(secret),
+                    ..Default::default()
+                }),
+            },
             ..Default::default()
         })
     }
@@ -87,9 +129,10 @@ impl ImapSmtpProvider {
         if let Some(backend) = guard.as_ref() {
             return Ok(backend.clone());
         }
+        let secret = self.secret().await?;
         let builder = BackendBuilder::new(
             self.lib_account(),
-            ImapContextBuilder::new(self.lib_account(), self.imap_config()),
+            ImapContextBuilder::new(self.lib_account(), self.imap_config(&secret)),
         );
         let backend = lib(builder.build().await).map_err(|e| ProviderError::classify(&e))?;
         let backend = Arc::new(backend);
@@ -101,38 +144,76 @@ impl ImapSmtpProvider {
         *self.backend.lock().await = None;
     }
 
-    /// Run an operation, reconnecting once if the connection looks broken.
+    /// Run an operation, reconnecting once if the connection looks broken or
+    /// the OAuth access token was refused.
     async fn run<T, F, Fut>(&self, op: F) -> ProviderResult<T>
     where
         F: Fn(Arc<ImapBackend>) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<T>>,
     {
+        let mut last =
+            ProviderError::new(ErrorKind::Network, "connection could not be re-established");
         for attempt in 0..2 {
-            let backend = self.connect().await?;
-            match op(backend).await {
+            let result = match self.connect().await {
+                Ok(backend) => op(backend).await.map_err(|e| ProviderError::classify(&e)),
+                Err(err) => Err(err),
+            };
+            let err = match result {
                 Ok(value) => return Ok(value),
-                Err(err) => {
-                    let err = ProviderError::classify(&err);
-                    if attempt == 0 && err.is_transient() {
-                        self.reset().await;
-                        continue;
-                    }
-                    return Err(err);
+                Err(err) => err,
+            };
+            let renew = self.is_oauth() && looks_like_auth_failure(&err);
+            if attempt == 0 && (err.is_transient() || renew) {
+                if renew {
+                    self.renew_token.store(true, Ordering::SeqCst);
                 }
+                self.reset().await;
+                last = err;
+                continue;
+            }
+            return Err(err);
+        }
+        Err(last)
+    }
+
+    /// Open an authenticated SMTP connection, renewing an OAuth token once if
+    /// the server refuses it.
+    async fn smtp_connect(
+        &self,
+    ) -> ProviderResult<
+        mail_send::SmtpClient<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>,
+    > {
+        let smtp = &self.config.smtp;
+        for attempt in 0..2 {
+            let secret = self.secret().await?;
+            let credentials = match self.credential {
+                Credential::Password(_) => Credentials::Plain {
+                    username: smtp.username.clone(),
+                    secret,
+                },
+                Credential::OAuth(_) => Credentials::XOauth2 {
+                    username: smtp.username.clone(),
+                    secret,
+                },
+            };
+            let builder = SmtpClientBuilder::new(smtp.host.clone(), smtp.port)
+                .implicit_tls(smtp.security == Security::Tls)
+                .credentials(credentials)
+                .timeout(SMTP_TIMEOUT);
+            match builder.connect().await {
+                Ok(client) => return Ok(client),
+                Err(mail_send::Error::AuthenticationFailed(_))
+                    if attempt == 0 && self.is_oauth() =>
+                {
+                    self.renew_token.store(true, Ordering::SeqCst);
+                }
+                Err(err) => return Err(smtp_error(err)),
             }
         }
         Err(ProviderError::new(
-            ErrorKind::Network,
-            "connection could not be re-established",
+            ErrorKind::Auth,
+            "SMTP: authentication failed",
         ))
-    }
-
-    fn smtp_builder(&self) -> SmtpClientBuilder<String> {
-        let smtp = &self.config.smtp;
-        SmtpClientBuilder::new(smtp.host.clone(), smtp.port)
-            .implicit_tls(smtp.security == Security::Tls)
-            .credentials((smtp.username.clone(), self.password.clone()))
-            .timeout(SMTP_TIMEOUT)
     }
 }
 
@@ -180,8 +261,7 @@ impl MailProvider for ImapSmtpProvider {
     async fn check(&self) -> ProviderResult<()> {
         let backend = self.connect().await?;
         lib(backend.list_folders().await).map_err(|e| ProviderError::classify(&e))?;
-        let client = self.smtp_builder().connect().await.map_err(smtp_error)?;
-        drop(client);
+        drop(self.smtp_connect().await?);
         Ok(())
     }
 
@@ -338,7 +418,7 @@ impl MailProvider for ImapSmtpProvider {
                 .collect(),
             body: request.raw.as_slice().into(),
         };
-        let mut client = self.smtp_builder().connect().await.map_err(smtp_error)?;
+        let mut client = self.smtp_connect().await?;
         client.send(message).await.map_err(smtp_error)
     }
 }

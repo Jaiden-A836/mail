@@ -5,7 +5,7 @@ Mail is a lightweight terminal email client with a full-screen, mouse-friendly i
 The look follows the *Industrial Forge* theme: graphite surfaces, burnt-orange accents, and `NO_COLOR` / reduced-color fallbacks.
 
 > [!IMPORTANT]
-> The IMAP/SMTP code path has been exercised only against an in-memory fake server (unit and UI tests). It has **not** been verified against a live Gmail, iCloud, Microsoft 365 or other real server, so no provider is claimed as supported yet. See [Known limitations](#known-limitations).
+> The IMAP/SMTP code path and the OAuth 2.0 sign-in have been exercised only against in-memory fakes and a local fake token server (unit and UI tests). They have **not** been verified against a live Gmail, iCloud, Microsoft 365 or other real server, so no provider is claimed as supported yet. See [Known limitations](#known-limitations).
 
 ## Features
 
@@ -45,7 +45,23 @@ Demo data is in memory only and nothing is sent.
 
 On first launch the account form opens. Pick a provider preset (it only prefills server names) or choose *Custom*, enter your address, password, and the IMAP/SMTP servers. Mail tests the IMAP and SMTP logins before saving anything. Wrong credentials, unreachable servers and certificate problems are reported in the form.
 
-Supported authentication: password or app password over TLS or STARTTLS. Certificates are always validated; there is no option to skip validation. OAuth 2.0 is not implemented, so accounts that only allow OAuth (such as most Microsoft 365 tenants) cannot be used yet.
+Supported authentication:
+
+- **Password or app password** over TLS or STARTTLS.
+- **OAuth 2.0 browser sign-in** (authorization code with PKCE and a `localhost` redirect, XOAUTH2 for IMAP and SMTP) for the Gmail and Outlook / Microsoft 365 presets.
+
+Certificates are always validated; there is no option to skip validation.
+
+### OAuth 2.0 setup
+
+Mail ships no OAuth client of its own, so you register one with the provider and enter its client ID in the account form (choose *Sign in with: Browser (OAuth 2.0)* on a Gmail or Outlook preset). Mail then opens your browser; if that fails, the dialog shows the address to open by hand. Esc cancels, and a sign-in that is not completed within five minutes is abandoned.
+
+| Provider | Register | Notes |
+|---|---|---|
+| Google | A *Desktop app* OAuth client in Google Cloud Console with the Gmail API enabled | Enter the client secret Google shows too; scope `https://mail.google.com/` |
+| Microsoft | An app registration in Microsoft Entra ID, platform *Mobile and desktop*, redirect URI `http://localhost`, delegated `IMAP.AccessAsUser.All`, `SMTP.Send`, `offline_access` | No client secret needed; the tenant must allow IMAP and authenticated SMTP |
+
+Tokens (and the client secret) are stored in the OS keyring, never in `config.toml`; only the provider name and client ID are saved there. Access tokens are renewed automatically and rotated refresh tokens are saved. If the sign-in expires or is revoked, Mail shows a sign-in dialog instead of a password prompt. To sign in again later, open Accounts (`a`) and press `p`.
 
 ## Keyboard and mouse
 
@@ -71,11 +87,11 @@ Mouse: click folders, messages and toolbar buttons; double-click a message for f
 |---|---|
 | Settings and accounts (no secrets) | `<config dir>/mail/config.toml` |
 | Message cache and drafts (SQLite) | `<data dir>/mail/mail.db` |
-| Passwords | OS keyring, service `mail-tui` |
+| Passwords, OAuth tokens and client secrets | OS keyring, service `mail-tui` |
 
 `<config dir>` and `<data dir>` are the platform defaults (for example `~/Library/Application Support` on macOS, `~/.config` and `~/.local/share` on Linux, `%APPDATA%` on Windows). Set `MAIL_CONFIG_DIR` or `MAIL_DATA_DIR` to override them. On Unix the cache directory is created owner-only. The cache holds message content, so treat it as private.
 
-If no keyring is available, the password is held in memory for the session and you are asked again on the next start. It is never written to a file. Mail does not write logs.
+If no keyring is available, the password or OAuth sign-in is held in memory for the session and you are asked again on the next start. It is never written to a file. Mail does not write logs.
 
 ## Terminals
 
@@ -84,7 +100,7 @@ Mouse, bracketed paste and color depth depend on the terminal. Color is detected
 ## Known limitations
 
 - Not verified against any real mail provider, and not built or run on Linux or Windows yet; development and tests ran on macOS only.
-- No OAuth 2.0.
+- OAuth 2.0 is limited to Google and Microsoft, needs your own registered client, and has not been tried against the real providers. Google may limit refresh tokens of unverified apps in testing mode.
 - Search is local: it covers cached headers and messages you have opened, not the whole server mailbox.
 - No conversation threading; messages are listed individually.
 - Only the newest page of each folder is refreshed on sync, so flag changes made elsewhere on older messages appear after scrolling or reloading that folder.

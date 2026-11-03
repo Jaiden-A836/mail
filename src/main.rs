@@ -4,7 +4,7 @@ use std::sync::Arc;
 use mail::app::{App, AppDeps, ProviderFactory};
 use mail::config::{AppConfig, Paths};
 use mail::credentials::SystemCredentials;
-use mail::provider::{ImapSmtpProvider, MailProvider};
+use mail::provider::{Credential, ImapSmtpProvider, MailProvider};
 use mail::store::Store;
 
 const HELP: &str = "Mail — a terminal email client
@@ -26,8 +26,8 @@ fn real_deps() -> anyhow::Result<AppDeps> {
     let paths = Paths::discover()?;
     let config = AppConfig::load(&paths.config_file)?;
     let store = Store::open(&paths.database)?;
-    let factory: ProviderFactory = Arc::new(|account, password| {
-        Arc::new(ImapSmtpProvider::new(account.clone(), password)) as Arc<dyn MailProvider>
+    let factory: ProviderFactory = Arc::new(|account, credential: Credential| {
+        Arc::new(ImapSmtpProvider::new(account.clone(), credential)) as Arc<dyn MailProvider>
     });
     Ok(AppDeps {
         config,
@@ -35,6 +35,12 @@ fn real_deps() -> anyhow::Result<AppDeps> {
         store,
         credentials: Arc::new(SystemCredentials::new()),
         factory,
+        browser: Arc::new(|url| {
+            // If no browser can be launched the sign-in dialog still shows
+            // the address to open by hand.
+            let _ = open::that_detached(url);
+        }),
+        oauth_endpoints: None,
     })
 }
 

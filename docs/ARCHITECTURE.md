@@ -14,6 +14,7 @@ the terminal interface, so every engine module is testable on its own.
 | TUI and input | `ratatui`, bundled `crossterm` | Cross-platform terminal and mouse events |
 | Multi-line editor | `ratatui-textarea` | Composer body and signature |
 | Cache and search | `rusqlite` (bundled SQLite, FTS5) | No system dependency |
+| OAuth 2.0 (PKCE, loopback redirect, refresh) | `oauth-lib` (Pimalaya) |
 | Credentials | `keyring` | macOS Keychain, Windows Credential Manager, Secret Service |
 
 Himalaya itself is a CLI; only its underlying libraries are used.
@@ -29,6 +30,9 @@ Himalaya itself is a CLI; only its underlying libraries are used.
 - `sync`: header sync with UIDVALIDITY checks, server-side deletion
   detection, flag/move/delete/send operations. Mutations touch the cache
   only after the server confirmed them.
+- `oauth`: browser sign-in and `TokenManager`, which hands out fresh access
+  tokens, persists rotated refresh tokens, and is the only place tokens are
+  renewed (email-lib is given the access token only).
 - `render`: parsing, plain/HTML text selection, terminal-escape stripping.
 - `compose`: recipient parsing, reply/forward drafts, MIME building.
 - `attachments`: filename sanitizing, no-overwrite saving, safe opening.
@@ -50,4 +54,7 @@ blocks on the network.
   memory only for the session if no keyring exists.
 - HTML mail is converted to text; no script, style or remote resource is
   ever loaded.
-- OAuth 2.0 is not implemented (see README limitations).
+- OAuth uses the user's own client registration; nothing is hardcoded. IMAP
+  uses email-lib's XOAUTH2 support, SMTP uses `mail-send`'s XOAUTH2.
+  email-lib's `keyring` feature is enabled only because its OAuth types
+  require it; Mail itself stores secrets through `credentials`.

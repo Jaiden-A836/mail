@@ -36,23 +36,19 @@ fn open_box(frame: &mut Frame<'_>, ui: &Ui, rect: Rect, title: &str) -> Rect {
 }
 
 fn button_row(frame: &mut Frame<'_>, ui: &mut Ui, area: Rect, ok: &str, cancel: &str) {
-    let ok_label = format!(" {ok} ");
-    let cancel_label = format!(" {cancel} ");
-    let ok_width = ok_label.chars().count() as u16;
-    let cancel_width = cancel_label.chars().count() as u16;
     let y = area.bottom().saturating_sub(1);
-    let ok_rect = Rect::new(area.x, y, ok_width, 1);
-    let cancel_rect = Rect::new(area.x + ok_width + 2, y, cancel_width, 1);
-    frame.render_widget(
-        Paragraph::new(ok_label).style(ui.theme.button_primary()),
-        ok_rect,
-    );
-    frame.render_widget(
-        Paragraph::new(cancel_label).style(ui.theme.button()),
-        cancel_rect,
-    );
-    ui.hits.push(ok_rect, Target::DialogOk);
-    ui.hits.push(cancel_rect, Target::DialogCancel);
+    let mut x = area.x;
+    if !ok.is_empty() {
+        let label = format!(" {ok} ");
+        let rect = Rect::new(x, y, label.chars().count() as u16, 1);
+        frame.render_widget(Paragraph::new(label).style(ui.theme.button_primary()), rect);
+        ui.hits.push(rect, Target::DialogOk);
+        x += rect.width + 2;
+    }
+    let label = format!(" {cancel} ");
+    let rect = Rect::new(x, y, label.chars().count() as u16, 1);
+    frame.render_widget(Paragraph::new(label).style(ui.theme.button()), rect);
+    ui.hits.push(rect, Target::DialogCancel);
 }
 
 fn draw_field(frame: &mut Frame<'_>, ui: &Ui, area: Rect, field: &crate::app::TextField) {
@@ -140,6 +136,53 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, ui: &mut Ui, area: Rect) {
                 folders.iter().map(String::as_str),
                 *selected,
             );
+        }
+        Dialog::SignIn {
+            account,
+            provider,
+            url,
+        } => {
+            let running = app.sign_in_running();
+            let rect = centered(area, width, 14);
+            ui.hits.push(rect, Target::DialogItem(usize::MAX));
+            let inner = open_box(
+                frame,
+                ui,
+                rect,
+                &format!("Sign in with {}", provider.label()),
+            );
+            let text = match (running, url) {
+                (false, _) => {
+                    let email = account
+                        .as_deref()
+                        .and_then(|id| app.account(id))
+                        .map_or("this account", |a| a.email.as_str());
+                    format!(
+                        "Your sign-in for {email} is missing or has expired. Press Enter to open your browser and sign in again."
+                    )
+                }
+                (true, None) => "Opening your browser…".to_string(),
+                (true, Some(url)) => format!(
+                    "{} Waiting for you to finish in the browser. If it did not open, copy this address into one:\n\n{url}",
+                    ui.theme.spinner(app.spinner)
+                ),
+            };
+            frame.render_widget(
+                Paragraph::new(text)
+                    .style(ui.theme.text())
+                    .wrap(Wrap { trim: false }),
+                Rect::new(
+                    inner.x,
+                    inner.y,
+                    inner.width,
+                    inner.height.saturating_sub(2),
+                ),
+            );
+            if running {
+                button_row(frame, ui, inner, "", "Esc: Cancel");
+            } else {
+                button_row(frame, ui, inner, "Enter: Open browser", "Esc: Later");
+            }
         }
         Dialog::Attachments { selected } => {
             let items: Vec<String> = match app.reader.as_ref().map(|r| &r.state) {

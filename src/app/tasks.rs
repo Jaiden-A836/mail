@@ -6,8 +6,10 @@ use std::sync::Arc;
 
 use super::{App, Dialog, Event, Focus, OpenMessage, ReaderState, Screen, Tone};
 use crate::attachments;
+use crate::config::AuthMethod;
 use crate::model::{AccountId, Flags, FolderRole, MessageSummary};
-use crate::provider::{ErrorKind, FlagKind, MailProvider, ProviderError};
+use crate::oauth::{self, OAuthApp, TokenManager, TokenSet};
+use crate::provider::{Credential, ErrorKind, FlagKind, MailProvider, ProviderError};
 use crate::render::{self, BodyMode, ParsedMessage};
 use crate::sync::{self, SendOutcome, SyncReport};
 
@@ -44,6 +46,15 @@ pub enum TaskResult {
     Tested {
         result: Result<(), ProviderError>,
     },
+    /// The authorization URL of a running browser sign-in.
+    SignInUrl {
+        url: String,
+    },
+    SignedIn {
+        /// `None` while adding a new account.
+        account: Option<AccountId>,
+        result: Result<TokenSet, ProviderError>,
+    },
     Attachment {
         opened: bool,
         result: Result<PathBuf, String>,
@@ -51,7 +62,7 @@ pub enum TaskResult {
 }
 
 impl App {
-    pub(super) fn spawn<F>(&mut self, future: F)
+    pub(super) fn spawn<F>(&mut self, future: F) -> tokio::task::AbortHandle
     where
         F: Future<Output = TaskResult> + Send + 'static,
     {
@@ -61,32 +72,80 @@ impl App {
             let result = future.await;
             // The receiver is gone only when the application is shutting down.
             let _ = tx.send(Event::Task(Box::new(result)));
-        });
+        })
+        .abort_handle()
     }
 
-    /// Get (or create) the provider for an account. Prompts for the password
-    /// when none is stored.
+    /// The OAuth application settings for an account.
+    pub(super) fn oauth_app(&self, account: &str) -> Option<OAuthApp> {
+        let AuthMethod::Oauth2(settings) = &self.config.account(account)?.auth else {
+            return None;
+        };
+        let secret = self.credentials.get(&oauth::secret_key(account));
+        let mut app = OAuthApp::new(settings, secret);
+        if let Some(endpoints) = &self.oauth_endpoints {
+            app.endpoints = endpoints.clone();
+        }
+        Some(app)
+    }
+
+    /// Get (or create) the provider for an account. Prompts for a password or
+    /// a browser sign-in when no credentials are stored.
     pub(super) fn provider(&mut self, account: &str) -> Option<Arc<dyn MailProvider>> {
         if let Some(provider) = self.providers.get(account) {
             return Some(provider.clone());
         }
         let config = self.config.account(account)?.clone();
-        match self.credentials.get(account) {
-            Some(password) => {
-                let provider = (self.factory)(&config, password);
+        let credential = match &config.auth {
+            AuthMethod::Password => self.credentials.get(account).map(Credential::Password),
+            AuthMethod::Oauth2(_) => {
+                let app = self.oauth_app(account)?;
+                oauth::load_tokens(self.credentials.as_ref(), account).map(|tokens| {
+                    Credential::OAuth(Arc::new(TokenManager::new(
+                        account,
+                        app,
+                        self.credentials.clone(),
+                        tokens,
+                    )))
+                })
+            }
+        };
+        match credential {
+            Some(credential) => {
+                let provider = (self.factory)(&config, credential);
                 self.providers.insert(account.to_string(), provider.clone());
                 Some(provider)
             }
             None => {
-                self.dialog = Some(Dialog::Password {
-                    account: account.to_string(),
-                    field: super::TextField::masked(),
-                    note: format!("Enter the password for {}", config.email),
-                });
-                self.dirty = true;
+                self.ask_for_credentials(account, "");
                 None
             }
         }
+    }
+
+    /// Prompt for whatever the account needs to authenticate again.
+    pub(super) fn ask_for_credentials(&mut self, account: &str, reason: &str) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let Some(config) = self.config.account(account) else {
+            return;
+        };
+        self.dialog = Some(match &config.auth {
+            AuthMethod::Password => Dialog::Password {
+                account: account.to_string(),
+                field: super::TextField::masked(),
+                note: format!("{reason} Enter the password for {}.", config.email)
+                    .trim()
+                    .to_string(),
+            },
+            AuthMethod::Oauth2(settings) => Dialog::SignIn {
+                account: Some(account.to_string()),
+                provider: settings.provider,
+                url: None,
+            },
+        });
+        self.dirty = true;
     }
 
     /// Replace the cached provider (after a password change).
@@ -312,16 +371,8 @@ impl App {
     /// new password so the user can recover without restarting.
     fn handle_auth_failure(&mut self, account: &str, error: &ProviderError) {
         self.forget_provider(account);
-        let email = self
-            .account(account)
-            .map_or(account.to_string(), |a| a.email.clone());
-        if self.dialog.is_none() {
-            self.dialog = Some(Dialog::Password {
-                account: account.to_string(),
-                field: super::TextField::masked(),
-                note: format!("{} Enter the password for {email} again.", error.summary()),
-            });
-        }
+        let reason = format!("{}.", error.summary().trim_end_matches('.'));
+        self.ask_for_credentials(account, &reason);
     }
 
     fn report_error(&mut self, account: Option<&str>, error: &ProviderError, context: &str) {
@@ -347,6 +398,14 @@ impl App {
     }
 
     pub fn handle_task(&mut self, result: TaskResult) {
+        if let TaskResult::SignInUrl { url } = result {
+            // Progress notice from a running sign-in; not a finished task.
+            if let Some(Dialog::SignIn { url: slot, .. }) = &mut self.dialog {
+                *slot = Some(url);
+            }
+            self.dirty = true;
+            return;
+        }
         self.busy = self.busy.saturating_sub(1);
         self.dirty = true;
         match result {
@@ -465,7 +524,9 @@ impl App {
                 }
             },
             TaskResult::Sent { draft_id, result } => self.finish_send(draft_id, result),
+            TaskResult::SignInUrl { .. } => {}
             TaskResult::Tested { result } => self.finish_account_test(result),
+            TaskResult::SignedIn { account, result } => self.finish_sign_in(account, result),
             TaskResult::Attachment { opened, result } => match result {
                 Ok(path) if opened => self.say(format!("Opened {}", path.display()), Tone::Success),
                 Ok(path) => self.say(format!("Saved to {}", path.display()), Tone::Success),

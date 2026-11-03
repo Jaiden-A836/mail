@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::model::AccountId;
+use crate::oauth::{OAuthProvider, OAuthSettings};
 
 /// Transport security. Plaintext connections are deliberately unsupported.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +46,17 @@ pub struct ServerConfig {
     pub username: String,
 }
 
+/// How an account authenticates. Secrets are never stored here.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "lowercase")]
+pub enum AuthMethod {
+    /// Password or app password kept in the credential store.
+    #[default]
+    Password,
+    /// Browser sign-in; tokens are kept in the credential store.
+    Oauth2(OAuthSettings),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountConfig {
     pub id: AccountId,
@@ -52,6 +64,8 @@ pub struct AccountConfig {
     pub display_name: Option<String>,
     pub imap: ServerConfig,
     pub smtp: ServerConfig,
+    #[serde(default)]
+    pub auth: AuthMethod,
     pub signature: Option<String>,
     /// Append a copy of sent mail to the Sent folder. Turn off for providers
     /// (such as Gmail) that already store sent mail themselves.
@@ -98,6 +112,8 @@ pub struct Preset {
     pub smtp_port: u16,
     pub smtp_security: Security,
     pub save_sent_copy: bool,
+    /// Browser sign-in (OAuth 2.0) provider for this preset, if any.
+    pub oauth: Option<OAuthProvider>,
     pub note: &'static str,
 }
 
@@ -109,6 +125,7 @@ pub const PRESETS: &[Preset] = &[
         smtp_port: 465,
         smtp_security: Security::Tls,
         save_sent_copy: true,
+        oauth: None,
         note: "",
     },
     Preset {
@@ -118,7 +135,18 @@ pub const PRESETS: &[Preset] = &[
         smtp_port: 465,
         smtp_security: Security::Tls,
         save_sent_copy: false,
-        note: "Requires an app password",
+        oauth: Some(OAuthProvider::Google),
+        note: "App password, or browser sign-in with your own Google OAuth client",
+    },
+    Preset {
+        name: "Outlook / Microsoft 365",
+        imap_host: "outlook.office365.com",
+        smtp_host: "smtp.office365.com",
+        smtp_port: 587,
+        smtp_security: Security::StartTls,
+        save_sent_copy: false,
+        oauth: Some(OAuthProvider::Microsoft),
+        note: "Browser sign-in with your own Microsoft Entra app registration",
     },
     Preset {
         name: "iCloud",
@@ -127,6 +155,7 @@ pub const PRESETS: &[Preset] = &[
         smtp_port: 587,
         smtp_security: Security::StartTls,
         save_sent_copy: true,
+        oauth: None,
         note: "Requires an app-specific password",
     },
     Preset {
@@ -136,6 +165,7 @@ pub const PRESETS: &[Preset] = &[
         smtp_port: 465,
         smtp_security: Security::Tls,
         save_sent_copy: true,
+        oauth: None,
         note: "Requires an app password",
     },
     Preset {
@@ -145,6 +175,7 @@ pub const PRESETS: &[Preset] = &[
         smtp_port: 465,
         smtp_security: Security::Tls,
         save_sent_copy: true,
+        oauth: None,
         note: "Requires an app password",
     },
 ];
@@ -292,6 +323,7 @@ mod tests {
                 security: Security::StartTls,
                 username: "me@example.com".into(),
             },
+            auth: AuthMethod::Password,
             signature: None,
             save_sent_copy: true,
         }
@@ -305,8 +337,53 @@ mod tests {
         config.add_account(account()).unwrap();
         config.save(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
-        assert!(!text.to_lowercase().contains("password"));
+        assert!(
+            !text.lines().any(|l| l.trim_start().starts_with("password")),
+            "no password key"
+        );
         assert_eq!(AppConfig::load(&path).unwrap(), config);
+    }
+
+    #[test]
+    fn oauth_settings_round_trip_without_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut acct = account();
+        acct.auth = AuthMethod::Oauth2(OAuthSettings {
+            provider: OAuthProvider::Google,
+            client_id: "id-1".into(),
+        });
+        let config = AppConfig {
+            accounts: vec![acct],
+            ..Default::default()
+        };
+        config.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("oauth2") && text.contains("id-1"));
+        assert!(!text.to_lowercase().contains("token") && !text.to_lowercase().contains("secret"));
+        assert_eq!(AppConfig::load(&path).unwrap(), config);
+    }
+
+    #[test]
+    fn accounts_saved_before_oauth_load_as_password_accounts() {
+        let text = r#"
+[[accounts]]
+id = "a_b_c"
+email = "a@b.co"
+[accounts.imap]
+host = "imap.b.co"
+port = 993
+security = "tls"
+username = "a@b.co"
+[accounts.smtp]
+host = "smtp.b.co"
+port = 465
+security = "tls"
+username = "a@b.co"
+"#;
+        let config: AppConfig = toml::from_str(text).unwrap();
+        assert_eq!(config.accounts[0].auth, AuthMethod::Password);
+        assert!(config.accounts[0].save_sent_copy);
     }
 
     #[test]

@@ -147,16 +147,37 @@ pub fn draw_form(frame: &mut Frame<'_>, app: &mut App, ui: &mut Ui, area: Rect) 
     let label_width = 16u16;
     let field_width = inner.width.saturating_sub(label_width + 3).min(48);
     let mut cursor: Option<Position> = None;
-    let fields = FormField::ORDER;
-    for field in fields {
-        if y >= inner.bottom().saturating_sub(4) && field != FormField::Submit {
-            break;
-        }
+    // Only fields that apply to the chosen sign-in method, scrolled so the
+    // focused one stays on screen in short terminals.
+    let shown: Vec<FormField> = FormField::ORDER
+        .into_iter()
+        .filter(|f| form.is_visible(*f) && *f != FormField::Submit)
+        .collect();
+    let capacity = (inner.height as usize).saturating_sub(2 + 3 + 3).max(1);
+    let focus_index = shown
+        .iter()
+        .position(|f| *f == form.focus)
+        .unwrap_or(shown.len());
+    let start = if focus_index >= capacity {
+        focus_index + 1 - capacity
+    } else {
+        0
+    }
+    .min(shown.len().saturating_sub(capacity));
+    let window = shown
+        .iter()
+        .skip(start)
+        .take(capacity)
+        .copied()
+        .chain([FormField::Submit]);
+    for field in window {
         let focused = form.focus == field;
         let row = Rect::new(inner.x, y, inner.width, 1);
         if field == FormField::Submit {
             let label = if form.testing {
-                format!(" {} Testing connection… ", ui.theme.spinner(app.spinner))
+                format!(" {} Working… ", ui.theme.spinner(app.spinner))
+            } else if form.oauth {
+                " Sign in with browser & add account ".to_string()
             } else {
                 " Test connection & add account ".to_string()
             };
@@ -194,6 +215,16 @@ pub fn draw_form(frame: &mut Frame<'_>, app: &mut App, ui: &mut Ui, area: Rect) 
         };
         let value = match field {
             FormField::Preset => format!("◂ {} ▸", PRESETS[form.preset].name),
+            FormField::Auth => format!(
+                "◂ {} ▸",
+                if form.oauth {
+                    "Browser (OAuth 2.0)"
+                } else {
+                    "Password"
+                }
+            ),
+            FormField::ClientId => form.client_id.display(),
+            FormField::ClientSecret => form.client_secret.display(),
             FormField::ImapSecurity => format!("◂ {} ▸", form.imap_security.label()),
             FormField::SmtpSecurity => format!("◂ {} ▸", form.smtp_security.label()),
             FormField::Email => form.email.display(),
@@ -217,6 +248,8 @@ pub fn draw_form(frame: &mut Frame<'_>, app: &mut App, ui: &mut Ui, area: Rect) 
                 FormField::Name => Some(form.name.cursor_column()),
                 FormField::Username => Some(form.username.cursor_column()),
                 FormField::Password => Some(form.password.cursor_column()),
+                FormField::ClientId => Some(form.client_id.cursor_column()),
+                FormField::ClientSecret => Some(form.client_secret.cursor_column()),
                 FormField::ImapHost => Some(form.imap_host.cursor_column()),
                 FormField::ImapPort => Some(form.imap_port.cursor_column()),
                 FormField::SmtpHost => Some(form.smtp_host.cursor_column()),

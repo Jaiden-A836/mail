@@ -4,15 +4,31 @@ use anyhow::{Result, bail};
 use ratatui_textarea::TextArea;
 
 use super::field::TextField;
-use crate::config::{AccountConfig, PRESETS, Security, ServerConfig, Settings, account_id_for};
+use crate::config::{
+    AccountConfig, AuthMethod, PRESETS, Security, ServerConfig, Settings, account_id_for,
+};
+use crate::oauth::OAuthSettings;
+
+/// The secret collected by the form, to be stored after a successful test.
+/// `Debug` is hand-written so secrets cannot leak into logs or panics.
+pub enum FormSecret {
+    Password(String),
+    /// Browser sign-in; the client secret is optional (Google needs one).
+    OAuth {
+        client_secret: Option<String>,
+    },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FormField {
     Preset,
+    Auth,
     Email,
     Name,
     Username,
     Password,
+    ClientId,
+    ClientSecret,
     ImapHost,
     ImapPort,
     ImapSecurity,
@@ -22,13 +38,25 @@ pub enum FormField {
     Submit,
 }
 
+impl std::fmt::Debug for FormSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Password(_) => "FormSecret::Password(..)",
+            Self::OAuth { .. } => "FormSecret::OAuth { .. }",
+        })
+    }
+}
+
 impl FormField {
-    pub const ORDER: [FormField; 12] = [
+    pub const ORDER: [FormField; 15] = [
         Self::Preset,
+        Self::Auth,
         Self::Email,
         Self::Name,
         Self::Username,
         Self::Password,
+        Self::ClientId,
+        Self::ClientSecret,
         Self::ImapHost,
         Self::ImapPort,
         Self::ImapSecurity,
@@ -41,6 +69,9 @@ impl FormField {
     pub fn label(self) -> &'static str {
         match self {
             Self::Preset => "Provider",
+            Self::Auth => "Sign in with",
+            Self::ClientId => "OAuth client ID",
+            Self::ClientSecret => "Client secret",
             Self::Email => "Email address",
             Self::Name => "Your name",
             Self::Username => "Username",
@@ -62,6 +93,10 @@ pub struct AccountForm {
     pub name: TextField,
     pub username: TextField,
     pub password: TextField,
+    /// Use browser sign-in (OAuth 2.0) instead of a password.
+    pub oauth: bool,
+    pub client_id: TextField,
+    pub client_secret: TextField,
     pub imap_host: TextField,
     pub imap_port: TextField,
     pub imap_security: Security,
@@ -83,6 +118,9 @@ impl Default for AccountForm {
             name: TextField::default(),
             username: TextField::default(),
             password: TextField::masked(),
+            oauth: false,
+            client_id: TextField::default(),
+            client_secret: TextField::masked(),
             imap_host: TextField::default(),
             imap_port: TextField::new("993"),
             imap_security: Security::Tls,
@@ -107,11 +145,14 @@ impl AccountForm {
             FormField::Name => Some(&mut self.name),
             FormField::Username => Some(&mut self.username),
             FormField::Password => Some(&mut self.password),
+            FormField::ClientId => Some(&mut self.client_id),
+            FormField::ClientSecret => Some(&mut self.client_secret),
             FormField::ImapHost => Some(&mut self.imap_host),
             FormField::ImapPort => Some(&mut self.imap_port),
             FormField::SmtpHost => Some(&mut self.smtp_host),
             FormField::SmtpPort => Some(&mut self.smtp_port),
             FormField::Preset
+            | FormField::Auth
             | FormField::ImapSecurity
             | FormField::SmtpSecurity
             | FormField::Submit => None,
@@ -123,10 +164,40 @@ impl AccountForm {
         self.text_field(focus)
     }
 
+    /// Fields that apply to the chosen sign-in method.
+    pub fn is_visible(&self, field: FormField) -> bool {
+        match field {
+            FormField::Password => !self.oauth,
+            FormField::ClientId | FormField::ClientSecret => self.oauth,
+            _ => true,
+        }
+    }
+
     pub fn move_focus(&mut self, delta: isize) {
         let order = FormField::ORDER;
-        let index = order.iter().position(|f| *f == self.focus).unwrap_or(0) as isize;
-        self.focus = order[(index + delta).rem_euclid(order.len() as isize) as usize];
+        let len = order.len() as isize;
+        let mut index = order.iter().position(|f| *f == self.focus).unwrap_or(0) as isize;
+        for _ in 0..order.len() {
+            index = (index + delta).rem_euclid(len);
+            if self.is_visible(order[index as usize]) {
+                break;
+            }
+        }
+        self.focus = order[index as usize];
+    }
+
+    /// Switch between password and browser sign-in. Browser sign-in exists
+    /// only for presets with a known OAuth provider.
+    pub fn toggle_auth(&mut self) -> Result<()> {
+        if self.oauth {
+            self.oauth = false;
+            return Ok(());
+        }
+        if PRESETS[self.preset].oauth.is_none() {
+            bail!("Browser sign-in is available for the Gmail and Outlook / Microsoft 365 presets");
+        }
+        self.oauth = true;
+        Ok(())
     }
 
     /// Called after the email field changes so the username follows it until
@@ -157,6 +228,9 @@ impl AccountForm {
             self.smtp_security = preset.smtp_security;
         }
         self.save_sent_copy = preset.save_sent_copy;
+        if preset.oauth.is_none() {
+            self.oauth = false;
+        }
     }
 
     /// Flip a security setting and move the port to the matching default when
@@ -184,7 +258,7 @@ impl AccountForm {
     }
 
     /// Validate the form. Returns the account and the password to store.
-    pub fn to_account(&self) -> Result<(AccountConfig, String)> {
+    pub fn to_account(&self) -> Result<(AccountConfig, FormSecret)> {
         let port = |text: &str, name: &str| -> Result<u16> {
             match text.trim().parse::<u16>() {
                 Ok(p) if p > 0 => Ok(p),
@@ -197,9 +271,36 @@ impl AccountForm {
         } else {
             self.username.text().trim().to_string()
         };
-        if self.password.is_empty() {
-            bail!("Password is required (use an app password where the provider offers one)");
-        }
+        let (auth, secret) = if self.oauth {
+            let Some(provider) = PRESETS[self.preset].oauth else {
+                bail!("Browser sign-in is not available for this provider");
+            };
+            let client_id = self.client_id.text().trim().to_string();
+            if client_id.is_empty() {
+                bail!(
+                    "Enter the OAuth client ID of your {} app registration",
+                    provider.label()
+                );
+            }
+            let client_secret = self.client_secret.text().trim().to_string();
+            (
+                AuthMethod::Oauth2(OAuthSettings {
+                    provider,
+                    client_id,
+                }),
+                FormSecret::OAuth {
+                    client_secret: (!client_secret.is_empty()).then_some(client_secret),
+                },
+            )
+        } else {
+            if self.password.is_empty() {
+                bail!("Password is required (use an app password where the provider offers one)");
+            }
+            (
+                AuthMethod::Password,
+                FormSecret::Password(self.password.text().to_string()),
+            )
+        };
         let name = self.name.text().trim();
         let account = AccountConfig {
             id: account_id_for(&email),
@@ -217,11 +318,12 @@ impl AccountForm {
                 security: self.smtp_security,
                 username,
             },
+            auth,
             signature: None,
             save_sent_copy: self.save_sent_copy,
         };
         account.validate()?;
-        Ok((account, self.password.text().to_string()))
+        Ok((account, secret))
     }
 }
 
@@ -348,11 +450,11 @@ mod tests {
 
     #[test]
     fn builds_an_account_from_the_form() {
-        let (account, password) = filled().to_account().unwrap();
+        let (account, secret) = filled().to_account().unwrap();
         assert_eq!(account.id, "me_example_com");
         assert_eq!(account.imap.username, "me@example.com");
         assert_eq!(account.smtp.port, 465);
-        assert_eq!(password, "app-password");
+        assert!(matches!(secret, FormSecret::Password(p) if p == "app-password"));
     }
 
     #[test]
@@ -376,6 +478,43 @@ mod tests {
         let mut form = filled();
         form.email.set("nope");
         assert!(form.to_account().is_err());
+    }
+
+    #[test]
+    fn oauth_needs_a_supported_preset_and_client_id() {
+        let mut form = filled();
+        assert!(
+            form.toggle_auth().is_err(),
+            "custom preset has no OAuth provider"
+        );
+        form.cycle_preset(1);
+        form.toggle_auth().unwrap();
+        form.password.clear();
+        assert!(
+            form.to_account()
+                .unwrap_err()
+                .to_string()
+                .contains("client ID")
+        );
+        form.client_id.set("abc.apps.example");
+        let (account, secret) = form.to_account().unwrap();
+        assert!(
+            matches!(account.auth, AuthMethod::Oauth2(ref o) if o.client_id == "abc.apps.example")
+        );
+        assert!(matches!(
+            secret,
+            FormSecret::OAuth {
+                client_secret: None
+            }
+        ));
+        // Focus skips the hidden password field and visits the OAuth fields.
+        form.focus = FormField::Name;
+        form.move_focus(1);
+        form.move_focus(1);
+        assert_eq!(form.focus, FormField::ClientId);
+        // Changing to a preset without OAuth turns it off again.
+        form.cycle_preset(3);
+        assert!(!form.oauth);
     }
 
     #[test]
