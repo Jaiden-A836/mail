@@ -1576,6 +1576,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 [[package]]
 name = "forge-ui"
 version = "0.1.0"
+source = "git+https://github.com/Jaiden-A836/forge-ui?rev=e0170439ea095b980a7217e2b79cf195656fe4ba#e0170439ea095b980a7217e2b79cf195656fe4ba"
 dependencies = [
  "ratatui",
 ]
