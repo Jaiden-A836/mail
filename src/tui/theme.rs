@@ -2,18 +2,18 @@
 
 use ratatui::style::{Color, Modifier, Style};
 
-pub const GRAPHITE: (u8, u8, u8) = (0x17, 0x1B, 0x21);
-pub const SLATE: (u8, u8, u8) = (0x34, 0x3B, 0x46);
-pub const ORANGE: (u8, u8, u8) = (0xD9, 0x78, 0x39);
-pub const RUST: (u8, u8, u8) = (0xA9, 0x4E, 0x3B);
-pub const STEEL: (u8, u8, u8) = (0x8F, 0x9C, 0xAC);
-pub const LIGHT: (u8, u8, u8) = (0xE5, 0xE8, 0xEE);
-const DEEP: (u8, u8, u8) = (0x22, 0x27, 0x2F);
-const BORDER: (u8, u8, u8) = (0x48, 0x51, 0x5D);
-const MUTED: (u8, u8, u8) = (0xA5, 0xAD, 0xB9);
-const SUCCESS: (u8, u8, u8) = (0x79, 0xB8, 0x9B);
-const WARNING: (u8, u8, u8) = (0xD5, 0xA1, 0x5F);
-const ERROR: (u8, u8, u8) = (0xD1, 0x7B, 0x70);
+pub const GRAPHITE: (u8, u8, u8) = forge_tui::rgb::GRAPHITE;
+pub const SLATE: (u8, u8, u8) = forge_tui::rgb::SLATE;
+pub const ORANGE: (u8, u8, u8) = forge_tui::rgb::BURNT_ORANGE;
+pub const RUST: (u8, u8, u8) = forge_tui::rgb::RUST_RED;
+pub const STEEL: (u8, u8, u8) = forge_tui::rgb::STEEL;
+pub const LIGHT: (u8, u8, u8) = forge_tui::rgb::WARM_LIGHT;
+const DEEP: (u8, u8, u8) = forge_tui::rgb::SURFACE;
+const BORDER: (u8, u8, u8) = forge_tui::rgb::BORDER;
+const MUTED: (u8, u8, u8) = forge_tui::rgb::MUTED;
+const SUCCESS: (u8, u8, u8) = forge_tui::rgb::OK;
+const WARNING: (u8, u8, u8) = forge_tui::rgb::WARN;
+const ERROR: (u8, u8, u8) = forge_tui::rgb::ERR;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorMode {
