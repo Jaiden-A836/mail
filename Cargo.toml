@@ -10,7 +10,7 @@ keywords = ["email", "imap", "tui", "terminal"]
 categories = ["command-line-utilities", "email"]
 
 [dependencies]
-forge-tui = { path = "../forge-tui" }
+forge-ui = { path = "../forge-ui" }
 anyhow = "1.0.104"
 async-trait = "0.1.92"
 base64 = "0.23.1"
