@@ -212,6 +212,20 @@ impl Theme {
         self.style(Tint::Steel, Some(Tint::Deep))
     }
 
+    /// A clickable control in the top bar.
+    pub fn tool_button(&self) -> Style {
+        self.style(Tint::Light, Some(Tint::Slate))
+    }
+
+    pub fn tool_button_muted(&self) -> Style {
+        self.style(Tint::Steel, Some(Tint::Slate))
+    }
+
+    pub fn tool_button_key(&self) -> Style {
+        self.style(Tint::Orange, Some(Tint::Slate))
+            .add_modifier(Modifier::BOLD)
+    }
+
     pub fn bar_accent(&self) -> Style {
         self.style(Tint::Orange, Some(Tint::Deep))
             .add_modifier(Modifier::BOLD)

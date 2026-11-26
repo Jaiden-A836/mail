@@ -154,15 +154,17 @@ pub fn draw_toolbar(frame: &mut Frame<'_>, app: &App, ui: &mut Ui, area: Rect) {
         );
         let enabled = !needs_message || has_message;
         let label_style = if enabled {
-            ui.theme.bar()
+            ui.theme.tool_button()
         } else {
-            ui.theme.bar_muted()
+            ui.theme.tool_button_muted()
         };
         spans.push(Span::styled(" ", ui.theme.bar()));
-        spans.push(Span::styled(key.to_string(), ui.theme.bar_accent()));
+        spans.push(Span::styled(format!(" {key}"), ui.theme.tool_button_key()));
         spans.push(Span::styled(format!(" {label} "), label_style));
-        ui.hits
-            .push(Rect::new(x, area.y, width, 1), Target::Toolbar(button));
+        ui.hits.push(
+            Rect::new(x + 1, area.y, width - 1, 1),
+            Target::Toolbar(button),
+        );
         x += width;
     }
     frame.render_widget(
@@ -190,9 +192,10 @@ pub fn draw_toolbar_simple(
             break;
         }
         spans.push(Span::styled(" ", ui.theme.bar()));
-        spans.push(Span::styled((*key).to_string(), ui.theme.bar_accent()));
-        spans.push(Span::styled(format!(" {label} "), ui.theme.bar()));
-        ui.hits.push(Rect::new(x, area.y, width, 1), *target);
+        spans.push(Span::styled(format!(" {key}"), ui.theme.tool_button_key()));
+        spans.push(Span::styled(format!(" {label} "), ui.theme.tool_button()));
+        ui.hits
+            .push(Rect::new(x + 1, area.y, width - 1, 1), *target);
         x += width;
     }
     frame.render_widget(
